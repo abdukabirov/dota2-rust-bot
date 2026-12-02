@@ -1,34 +1,29 @@
-use crate::domain::r#match::{DraftAction, Match, Team, Tournament};
+use crate::domain::r#match::{DataSource, DraftAction, Match, ProviderRef, Team, Tournament};
+use crate::providers::{
+    ensure_source,
+    http::{ApiHttpClient, ProviderError, ProviderRequestBudget},
+    MatchProvider as ProviderContract, ProviderData,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use reqwest::Client;
-use serde::{de::Deserializer, Deserialize};
+use serde::{de::Deserializer, Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
-use tokio::time::sleep;
 use tokio::{
     sync::{Mutex, OnceCell},
     task::JoinSet,
 };
 
-#[async_trait]
-pub trait MatchProvider: Clone + Send + Sync + 'static {
-    async fn live_matches(&self) -> Result<Vec<Match>>;
-    async fn recent_matches(&self) -> Result<Vec<Match>>;
-    async fn get_match(&self, id: i64) -> Result<Match>;
-    async fn tournaments(&self) -> Result<Vec<Tournament>>;
-    async fn tournament_matches(&self, league_id: i64) -> Result<Vec<Match>>;
-}
-
 type TeamCache = Arc<Mutex<HashMap<i64, Arc<OnceCell<Option<ApiTeam>>>>>>;
 
 #[derive(Clone)]
 pub struct OpenDotaClient {
-    client: Client,
+    client: ApiHttpClient,
     base_url: String,
     hero_names: Arc<OnceCell<HashMap<u32, ApiHero>>>,
     leagues: Arc<OnceCell<HashMap<i64, ApiLeague>>>,
@@ -36,9 +31,14 @@ pub struct OpenDotaClient {
 }
 
 impl OpenDotaClient {
-    pub fn new(base_url: String, timeout: Duration) -> Result<Self> {
+    pub fn with_budget(
+        base_url: String,
+        timeout: Duration,
+        max_concurrent_requests: usize,
+        budget: Option<ProviderRequestBudget>,
+    ) -> Result<Self> {
         Ok(Self {
-            client: Client::builder().timeout(timeout).build()?,
+            client: ApiHttpClient::with_budget(timeout, max_concurrent_requests, budget)?,
             base_url: base_url.trim_end_matches('/').to_owned(),
             hero_names: Arc::new(OnceCell::new()),
             leagues: Arc::new(OnceCell::new()),
@@ -46,34 +46,52 @@ impl OpenDotaClient {
         })
     }
 
+    pub async fn should_pause_background(&self) -> Result<bool, ProviderError> {
+        self.client.should_pause_background().await
+    }
+
+    async fn reference_catalogues(&self) -> Result<Value> {
+        let heroes = self.get::<Vec<ApiHero>>("/heroes").await?;
+        Ok(json!({ "heroes": heroes }))
+    }
+
+    async fn synchronize_job(
+        &self,
+        job: crate::providers::SyncJob,
+    ) -> Result<crate::providers::ProviderSyncData> {
+        use crate::providers::{ProviderSyncData, SyncJob};
+
+        let payload = match job {
+            SyncJob::OpenDotaLive => {
+                serde_json::to_value(<Self as ProviderContract>::live_matches(self).await?.data)?
+            }
+            SyncJob::OpenDotaRecent => {
+                serde_json::to_value(<Self as ProviderContract>::recent_matches(self).await?.data)?
+            }
+            SyncJob::OpenDotaTournaments => {
+                let leagues = self.get::<Vec<ApiLeague>>("/leagues").await?;
+                serde_json::to_value(tournaments_from_leagues(leagues))?
+            }
+            SyncJob::OpenDotaReference => self.reference_catalogues().await?,
+            _ => anyhow::bail!("sync job {} does not belong to OpenDota", job.resource()),
+        };
+        Ok(ProviderSyncData {
+            source: DataSource::OpenDota,
+            resource: job.resource(),
+            payload,
+            raw_payload: None,
+        })
+    }
+
     async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T> {
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match self
-                .client
-                .get(format!("{}{path}", self.base_url))
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    return response
-                        .json()
-                        .await
-                        .with_context(|| format!("OpenDota {path} returned an invalid response"))
-                }
-                Ok(response) => {
-                    last_error = Some(anyhow::anyhow!(
-                        "OpenDota {path} returned HTTP status {}",
-                        response.status()
-                    ))
-                }
-                Err(error) => last_error = Some(error.into()),
-            }
-            if attempt < 2 {
-                sleep(Duration::from_millis(250 * 2_u64.pow(attempt))).await;
-            }
-        }
-        Err(last_error.expect("retry always records an error"))
+        self.client
+            .get_json(
+                DataSource::OpenDota,
+                &format!("{}{path}", self.base_url),
+                None,
+            )
+            .await
+            .with_context(|| format!("OpenDota request failed for {path}"))
     }
 
     async fn league_map(&self) -> Result<&HashMap<i64, ApiLeague>> {
@@ -92,57 +110,55 @@ impl OpenDotaClient {
 }
 
 #[async_trait]
-impl MatchProvider for OpenDotaClient {
-    async fn live_matches(&self) -> Result<Vec<Match>> {
+impl ProviderContract for OpenDotaClient {
+    fn source_priority(&self) -> Vec<DataSource> {
+        vec![DataSource::OpenDota]
+    }
+
+    async fn live_matches(&self) -> Result<ProviderData<Vec<Match>>> {
         let mut values = self.get::<Vec<ApiMatch>>("/live").await?;
         let leagues = self.league_map().await?;
         retain_premium_leagues(&mut values, leagues);
-        Ok(self.enrich_matches(values).await)
+        Ok(ProviderData::new(
+            DataSource::OpenDota,
+            self.enrich_matches(values).await,
+        ))
     }
 
-    async fn recent_matches(&self) -> Result<Vec<Match>> {
-        Ok(self
-            .get::<Vec<ApiMatch>>("/proMatches?limit=20")
-            .await?
-            .into_iter()
-            .map(Match::from)
-            .collect())
+    async fn recent_matches(&self) -> Result<ProviderData<Vec<Match>>> {
+        Ok(ProviderData::new(
+            DataSource::OpenDota,
+            self.get::<Vec<ApiMatch>>("/proMatches?limit=20")
+                .await?
+                .into_iter()
+                .map(Match::from)
+                .collect(),
+        ))
     }
 
-    async fn get_match(&self, id: i64) -> Result<Match> {
+    async fn get_match(&self, reference: ProviderRef) -> Result<ProviderData<Match>> {
+        let id = ensure_source(reference, DataSource::OpenDota)?;
         let value = self.get::<ApiMatch>(&format!("/matches/{id}")).await?;
-        self.enrich_matches(vec![value])
+        let value = self
+            .enrich_matches(vec![value])
             .await
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow::anyhow!("OpenDota returned no match for {id}"))
+            .ok_or_else(|| anyhow::anyhow!("OpenDota returned no match for {id}"))?;
+        Ok(ProviderData::new(DataSource::OpenDota, value))
     }
 
-    async fn tournaments(&self) -> Result<Vec<Tournament>> {
+    async fn tournaments(&self) -> Result<ProviderData<Vec<Tournament>>> {
         let leagues = self.league_map().await?;
-        let mut tournaments = leagues
-            .values()
-            .filter_map(|league| {
-                Some(Tournament {
-                    id: league.league_id,
-                    name: league.name.clone(),
-                    series: tournament_series(&league.name)?.to_owned(),
-                })
-            })
-            .collect::<Vec<_>>();
-        tournaments.sort_by(|left, right| {
-            left.series
-                .cmp(&right.series)
-                .then_with(|| right.id.cmp(&left.id))
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        Ok(tournaments)
+        let tournaments = tournaments_from_leagues(leagues.values().cloned().collect());
+        Ok(ProviderData::new(DataSource::OpenDota, tournaments))
     }
 
-    async fn tournament_matches(&self, league_id: i64) -> Result<Vec<Match>> {
-        let tournament = self
-            .tournaments()
+    async fn tournament_matches(&self, reference: ProviderRef) -> Result<ProviderData<Vec<Match>>> {
+        let league_id = ensure_source(reference, DataSource::OpenDota)?;
+        let tournament = <Self as ProviderContract>::tournaments(self)
             .await?
+            .data
             .into_iter()
             .find(|tournament| tournament.id == league_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown tournament league id {league_id}"))?;
@@ -159,7 +175,19 @@ impl MatchProvider for OpenDotaClient {
                 .cmp(&left.started_at)
                 .then_with(|| right.id.cmp(&left.id))
         });
-        Ok(matches)
+        Ok(ProviderData::new(DataSource::OpenDota, matches))
+    }
+
+    async fn synchronize(
+        &self,
+        job: crate::providers::SyncJob,
+    ) -> Result<crate::providers::ProviderSyncData> {
+        self.synchronize_job(job).await
+    }
+
+    async fn should_pause_background(&self, source: DataSource) -> Result<bool> {
+        ensure_source(ProviderRef { source, id: 1 }, DataSource::OpenDota)?;
+        Ok(self.should_pause_background().await?)
     }
 }
 
@@ -176,6 +204,29 @@ fn tournament_series(name: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn tournaments_from_leagues(leagues: Vec<ApiLeague>) -> Vec<Tournament> {
+    let mut tournaments = leagues
+        .into_iter()
+        .filter_map(|league| {
+            Some(Tournament {
+                id: league.league_id,
+                provider: DataSource::OpenDota,
+                canonical_id: None,
+                schedule_ref: None,
+                name: league.name.clone(),
+                series: tournament_series(&league.name)?.to_owned(),
+            })
+        })
+        .collect::<Vec<_>>();
+    tournaments.sort_by(|left, right| {
+        left.series
+            .cmp(&right.series)
+            .then_with(|| right.id.cmp(&left.id))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    tournaments
 }
 
 impl OpenDotaClient {
@@ -346,7 +397,7 @@ struct ApiMatch {
     players: Vec<ApiLivePlayer>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ApiLeague {
     #[serde(rename = "leagueid")]
     league_id: i64,
@@ -378,7 +429,7 @@ struct ApiLivePlayer {
     hero_name: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ApiHero {
     id: u32,
     #[serde(default)]
@@ -541,25 +592,41 @@ impl From<ApiMatch> for Match {
         }
         Self {
             id: value.match_id,
+            provider: DataSource::OpenDota,
+            canonical_id: None,
+            schedule_ref: None,
+            sides_known: true,
             series_id: value.series_id,
+            event_series_id: None,
             series_type: value.series_type,
+            number_of_games: None,
             radiant: Team {
                 name: team_name(value.radiant_name, value.radiant_team_id, "Radiant"),
                 score: value.radiant_score,
+                score_known: true,
                 team_id: value.radiant_team_id,
                 logo_url: None,
             },
             dire: Team {
                 name: team_name(value.dire_name, value.dire_team_id, "Dire"),
                 score: value.dire_score,
+                score_known: true,
                 team_id: value.dire_team_id,
                 logo_url: None,
             },
             radiant_win: value.radiant_win,
+            winner_team_id: if value.radiant_win == Some(true) {
+                value.radiant_team_id
+            } else if value.radiant_win == Some(false) {
+                value.dire_team_id
+            } else {
+                None
+            },
             tournament: value.league_name,
             started_at,
             finished: value.radiant_win.is_some(),
             draft,
+            games: Vec::new(),
         }
     }
 }
@@ -645,6 +712,7 @@ mod tests {
         let mut team = Team {
             name: "Team #42".into(),
             score: 0,
+            score_known: false,
             team_id: Some(42),
             logo_url: None,
         };

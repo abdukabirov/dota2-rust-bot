@@ -1,7 +1,7 @@
 pub mod handlers;
 
 use crate::{
-    providers::opendota::MatchProvider, repositories::database::DatabaseRepository,
+    providers::MatchProvider, repositories::database::DatabaseRepository,
     services::matches::MatchService,
 };
 use anyhow::Result;

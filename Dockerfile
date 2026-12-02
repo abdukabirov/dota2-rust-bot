@@ -1,10 +1,10 @@
-FROM rust:1.82-bookworm AS build
+FROM rust:1.96-bookworm AS build
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 WORKDIR /app

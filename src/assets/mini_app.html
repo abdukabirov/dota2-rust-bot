@@ -239,6 +239,12 @@
       .match-card:active {
         transform: scale(0.99);
       }
+      .upcoming-card {
+        cursor: default;
+      }
+      .upcoming-card:hover {
+        border-color: var(--border);
+      }
       .league-row {
         display: flex;
         align-items: center;
@@ -435,6 +441,11 @@
         border-color: #ff798844;
         background: #ff798812;
         color: var(--dire);
+      }
+      .team-logo.neutral {
+        border-color: #a78bfa55;
+        background: #a78bfa12;
+        color: var(--accent);
       }
       .team-logo img {
         position: absolute;
@@ -806,6 +817,9 @@
         </div>
         <p id="status" class="status" role="status" aria-live="polite"></p>
         <div id="matchList" class="match-list"></div>
+        <h2 class="section-label">Ближайшие матчи</h2>
+        <p id="upcomingStatus" class="status" role="status" aria-live="polite"></p>
+        <div id="upcomingList" class="match-list"></div>
         <div id="emptyState" class="empty" hidden>
           <div class="empty-mark" aria-hidden="true">D2</div>
           <h2>Сейчас матчей нет</h2>
@@ -954,7 +968,12 @@
         const refreshButton = document.getElementById("refreshButton");
         const count = document.getElementById("matchCount");
         const historyStatus = document.getElementById("historyStatus");
+        const upcomingStatus = document.getElementById("upcomingStatus");
+        const upcomingList = document.getElementById("upcomingList");
         let matches = [];
+        let upcomingMatches = [];
+        let upcomingResponseMeta = { stale: false, fetchedAt: null };
+        let upcomingBusy = false;
         let tournaments = [];
         let historyMatches = [];
         let selectedSeriesMatches = [];
@@ -969,6 +988,9 @@
         let selectedSeries = "BLAST";
         let busy = false;
         let historyBusy = false;
+        let liveResponseMeta = { stale: false, fetchedAt: null, source: null };
+        let historyResponseMeta = { stale: false, fetchedAt: null, source: null };
+        let detailResponseMeta = { stale: false, fetchedAt: null, source: null };
         const historyPageSize = 20;
 
         tg?.ready();
@@ -1016,6 +1038,35 @@
           };
         }
 
+        function responseMeta(response) {
+          const fetchedAt = Number(response.headers.get("x-data-fetched-at"));
+          return {
+            stale: response.headers.get("x-data-stale") === "true",
+            fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : null,
+            source: response.headers.get("x-data-source"),
+          };
+        }
+
+        function staleMessage(meta) {
+          if (!meta.stale) return "";
+          const updated = meta.fetchedAt
+            ? new Date(meta.fetchedAt * 1000).toLocaleString("ru-RU")
+            : "время неизвестно";
+          return "Показан кэш от " + updated + "; данные устарели.";
+        }
+
+        function providerKey(entity) {
+          return (
+            (entity.provider || "opendota") +
+            "~" +
+            encodeURIComponent(entity.id)
+          );
+        }
+
+        function scoreText(team) {
+          return team?.score_known ? String(team.score) : "—";
+        }
+
         function formatElapsed(startedAt) {
           const start = Date.parse(startedAt);
           if (!Number.isFinite(start)) return "Время обновляется";
@@ -1057,10 +1108,13 @@
           return wrapper;
         }
 
-        function teamView(team, side) {
-          const wrapper = node("div", "team " + side);
-          wrapper.appendChild(teamLogo(team, side));
-          wrapper.appendChild(node("span", "team-name", team?.name || side));
+        function teamView(team, side, sidesKnown = true) {
+          const visualSide = sidesKnown ? side : "neutral";
+          const wrapper = node("div", "team" + (sidesKnown ? " " + side : ""));
+          wrapper.appendChild(teamLogo(team, visualSide));
+          wrapper.appendChild(
+            node("span", "team-name", team?.name || "Команда не указана"),
+          );
           return wrapper;
         }
 
@@ -1086,17 +1140,23 @@
               node("span", "league-name", match.tournament || "PRO TOURNAMENT"),
             );
             const badge = node("span", "live-tag");
-            badge.appendChild(node("span", "live-dot"));
-            badge.appendChild(node("span", "", "LIVE"));
+            if (!liveResponseMeta.stale) badge.appendChild(node("span", "live-dot"));
+            badge.appendChild(
+              node("span", "", liveResponseMeta.stale ? "КЭШ" : "LIVE"),
+            );
             league.appendChild(badge);
             const matchup = node("div", "matchup");
-            matchup.appendChild(teamView(match.radiant, "radiant"));
+            matchup.appendChild(
+              teamView(match.radiant, "radiant", match.sides_known !== false),
+            );
             const score = node("span", "score");
-            score.appendChild(node("span", "", match.radiant?.score ?? 0));
+            score.appendChild(node("span", "", scoreText(match.radiant)));
             score.appendChild(node("span", "score-separator", ":"));
-            score.appendChild(node("span", "", match.dire?.score ?? 0));
+            score.appendChild(node("span", "", scoreText(match.dire)));
             matchup.appendChild(score);
-            matchup.appendChild(teamView(match.dire, "dire"));
+            matchup.appendChild(
+              teamView(match.dire, "dire", match.sides_known !== false),
+            );
             const meta = node("div", "match-meta");
             meta.appendChild(
               node("span", "match-meta-item", "ID " + String(match.id)),
@@ -1107,6 +1167,72 @@
             card.append(league, matchup, meta);
             card.addEventListener("click", () => openMatch(match, "live"));
             matchList.appendChild(card);
+          }
+        }
+
+        function renderUpcomingList() {
+          upcomingList.replaceChildren();
+          for (const match of upcomingMatches) {
+            const card = node("article", "match-card upcoming-card");
+            const league = node("div", "league-row");
+            league.appendChild(
+              node("span", "league-mark", initials(match.tournament || "Dota")),
+            );
+            league.appendChild(
+              node("span", "league-name", match.tournament || "PRO TOURNAMENT"),
+            );
+            league.appendChild(
+              node(
+                "span",
+                "live-tag",
+                upcomingResponseMeta.stale ? "КЭШ" : "СКОРО",
+              ),
+            );
+            const matchup = node("div", "matchup");
+            matchup.appendChild(teamView(match.radiant, "radiant", false));
+            matchup.appendChild(node("span", "score", "vs"));
+            matchup.appendChild(teamView(match.dire, "dire", false));
+            const meta = node("div", "match-meta");
+            const start = Date.parse(match.started_at || "");
+            meta.appendChild(
+              node(
+                "span",
+                "match-meta-item",
+                Number.isFinite(start)
+                  ? new Date(start).toLocaleString("ru-RU")
+                  : "Время неизвестно",
+              ),
+            );
+            card.append(league, matchup, meta);
+            upcomingList.appendChild(card);
+          }
+        }
+
+        async function loadUpcomingMatches() {
+          if (upcomingBusy) return;
+          upcomingBusy = true;
+          try {
+            const response = await fetch("/api/matches/upcoming", {
+              headers: apiHeaders(),
+              cache: "no-store",
+            });
+            if (!response.ok)
+              throw new Error("Расписание временно недоступно.");
+            const payload = await response.json();
+            if (!Array.isArray(payload))
+              throw new Error("Сервис вернул некорректное расписание.");
+            upcomingMatches = payload;
+            upcomingResponseMeta = responseMeta(response);
+            const staleNote = staleMessage(upcomingResponseMeta);
+            upcomingStatus.textContent =
+              staleNote || (payload.length ? "" : "Предстоящих матчей пока нет.");
+            upcomingList.hidden = false;
+            renderUpcomingList();
+          } catch (error) {
+            upcomingStatus.textContent =
+              error.message || "Не удалось загрузить расписание.";
+          } finally {
+            upcomingBusy = false;
           }
         }
 
@@ -1157,7 +1283,8 @@
             if (!Array.isArray(payload))
               throw new Error("Сервис вернул некорректный список турниров.");
             tournaments = payload;
-            historyStatus.textContent = "";
+            historyResponseMeta = responseMeta(response);
+            historyStatus.textContent = staleMessage(historyResponseMeta);
             renderTournaments();
           } catch (error) {
             historyStatus.textContent =
@@ -1187,7 +1314,7 @@
           try {
             const response = await fetch(
               "/api/tournaments/" +
-                encodeURIComponent(tournament.id) +
+                providerKey(tournament) +
                 "/matches",
               {
                 headers: apiHeaders(),
@@ -1204,6 +1331,7 @@
             if (!Array.isArray(payload))
               throw new Error("Сервис вернул некорректный список матчей.");
             historyMatches = payload;
+            historyResponseMeta = responseMeta(response);
             historyPage = 0;
             renderHistoryMatches(tournament);
             historyStatus.textContent = historyMatches.length
@@ -1212,7 +1340,9 @@
                 historyMatches.length +
                 " " +
                 matchWord(historyMatches.length)
-              : "Для этого турнира OpenDota пока не вернула матчи.";
+              : "Для этого турнира источник пока не вернул матчи.";
+            const staleNote = staleMessage(historyResponseMeta);
+            if (staleNote) historyStatus.textContent += " · " + staleNote;
           } catch (error) {
             list.replaceChildren();
             historyStatus.textContent =
@@ -1262,22 +1392,34 @@
             const direKey = first.dire?.team_id || first.dire?.name || "dire";
             let radiantWins = 0;
             let direWins = 0;
+            let hasKnownWinner = false;
             for (const match of group.matches) {
-              if (match.radiant_win === undefined || match.radiant_win === null)
-                continue;
-              const winner = match.radiant_win ? match.radiant : match.dire;
-              const winnerKey = winner?.team_id || winner?.name;
-              if (winnerKey === radiantKey) radiantWins++;
-              else if (winnerKey === direKey) direWins++;
+              let winnerKey = match.winner_team_id;
+              if (winnerKey === undefined || winnerKey === null) {
+                if (
+                  match.radiant_win === undefined ||
+                  match.radiant_win === null
+                )
+                  continue;
+                const winner = match.radiant_win ? match.radiant : match.dire;
+                winnerKey = winner?.team_id || winner?.name;
+              }
+              if (winnerKey === radiantKey) {
+                radiantWins++;
+                hasKnownWinner = true;
+              } else if (winnerKey === direKey) {
+                direWins++;
+                hasKnownWinner = true;
+              }
             }
             const card = node("button", "match-card");
             card.type = "button";
             card.setAttribute(
               "aria-label",
               "Открыть серию: " +
-                (first.radiant?.name || "Radiant") +
+                (first.radiant?.name || "Команда не указана") +
                 " — " +
-                (first.dire?.name || "Dire"),
+                (first.dire?.name || "Команда не указана"),
             );
             const league = node("div", "league-row");
             league.append(
@@ -1288,15 +1430,24 @@
                 tournament.name +
                   " · " +
                   group.matches.length +
-                  " " +
-                  mapWord(group.matches.length),
+                  (first.provider === "pandascore"
+                    ? " матчей"
+                    : " " + mapWord(group.matches.length)),
               ),
             );
             const matchup = node("div", "matchup");
             matchup.append(
-              teamView(first.radiant, "radiant"),
-              node("span", "score", radiantWins + " : " + direWins),
-              teamView(first.dire, "dire"),
+              teamView(
+                first.radiant,
+                "radiant",
+                first.sides_known !== false,
+              ),
+              node(
+                "span",
+                "score",
+                hasKnownWinner ? radiantWins + " : " + direWins : "— : —",
+              ),
+              teamView(first.dire, "dire", first.sides_known !== false),
             );
             const meta = node("div", "match-meta");
             const lastMatch = group.matches[group.matches.length - 1];
@@ -1344,10 +1495,15 @@
           document.getElementById("historyBackButton").textContent = "К сериям";
           document.getElementById("historyMatchList").hidden = false;
           historyStatus.textContent =
-            "Карты серии · " +
+            (group.matches[0]?.provider === "pandascore"
+              ? "Матчи серии · "
+              : "Карты серии · ") +
             selectedSeriesMatches.length +
-            " " +
-            mapWord(selectedSeriesMatches.length);
+            (group.matches[0]?.provider === "pandascore"
+              ? " матчей"
+              : " " + mapWord(selectedSeriesMatches.length));
+          if (historyResponseMeta.stale)
+            historyStatus.textContent += " · " + staleMessage(historyResponseMeta);
           renderSeriesMaps();
         }
 
@@ -1366,22 +1522,34 @@
             card.type = "button";
             card.setAttribute(
               "aria-label",
-              "Открыть карту " + (start + index + 1),
+              match.provider === "pandascore"
+                ? "Открыть матч серии"
+                : "Открыть карту " + (start + index + 1),
             );
             const league = node("div", "league-row");
             league.append(
               node("span", "league-mark", String(start + index + 1)),
-              node("span", "league-name", "Карта " + (start + index + 1)),
+              node(
+                "span",
+                "league-name",
+                match.provider === "pandascore"
+                  ? "Матч серии"
+                  : "Карта " + (start + index + 1),
+              ),
             );
             const matchup = node("div", "matchup");
             matchup.append(
-              teamView(match.radiant, "radiant"),
+              teamView(
+                match.radiant,
+                "radiant",
+                match.sides_known !== false,
+              ),
               node(
                 "span",
                 "score",
-                (match.radiant?.score ?? 0) + " : " + (match.dire?.score ?? 0),
+                scoreText(match.radiant) + " : " + scoreText(match.dire),
               ),
-              teamView(match.dire, "dire"),
+              teamView(match.dire, "dire", match.sides_known !== false),
             );
             const meta = node("div", "match-meta");
             const time = match.started_at ? Date.parse(match.started_at) : NaN;
@@ -1397,7 +1565,11 @@
             );
             card.append(league, matchup, meta);
             card.addEventListener("click", () =>
-              openMatch(match, "history", start + index + 1),
+              openMatch(
+                match,
+                "history",
+                match.provider === "pandascore" ? null : start + index + 1,
+              ),
             );
             list.appendChild(card);
           }
@@ -1476,9 +1648,11 @@
           document.getElementById("detailHeading").textContent =
             selectedMapNumber
               ? "Карта " + selectedMapNumber + " · составы и драфт"
-              : "Составы и драфт";
+              : selectedMatch.sides_known === false
+                ? "Матч серии · подробности"
+                : "Составы и драфт";
           document.getElementById("detailLeague").textContent =
-            selectedMatch.tournament || "DOTA 2 · LIVE";
+            selectedMatch.tournament || "DOTA 2";
           const board = document.getElementById("scoreboard");
           board.replaceChildren();
           for (const [team, side] of [
@@ -1486,37 +1660,54 @@
             [selectedMatch.dire, "dire"],
           ]) {
             const panel = node("div", "score-side");
-            panel.appendChild(teamLogo(team, side));
-            panel.appendChild(node("span", "team-name", team?.name || side));
+            const visualSide =
+              selectedMatch.sides_known === false ? "neutral" : side;
+            panel.appendChild(teamLogo(team, visualSide));
+            panel.appendChild(
+              node("span", "team-name", team?.name || "Команда не указана"),
+            );
             if (side === "radiant") board.appendChild(panel);
             else {
               board.appendChild(
                 node(
                   "div",
                   "detail-score",
-                  (selectedMatch.radiant?.score ?? 0) +
+                  scoreText(selectedMatch.radiant) +
                     " : " +
-                    (selectedMatch.dire?.score ?? 0),
+                    scoreText(selectedMatch.dire),
                 ),
               );
               board.appendChild(panel);
             }
           }
           const draft = document.getElementById("draftGrid");
-          draft.replaceChildren(
-            renderDraft(selectedMatch.radiant || {}, "radiant"),
-            renderDraft(selectedMatch.dire || {}, "dire"),
-          );
+          if (selectedMatch.sides_known === false) {
+            const unavailable = node("section", "draft-side");
+            unavailable.appendChild(node("h3", "faction", "Draft"));
+            unavailable.appendChild(
+              node(
+                "div",
+                "no-data",
+                "Стороны и picks/bans для этого матча не подтверждены источником.",
+              ),
+            );
+            draft.replaceChildren(unavailable);
+          } else {
+            draft.replaceChildren(
+              renderDraft(selectedMatch.radiant || {}, "radiant"),
+              renderDraft(selectedMatch.dire || {}, "dire"),
+            );
+          }
         }
 
         async function loadMatchDetails(match) {
           const detailStatus = document.getElementById("detailStatus");
           detailStatus.classList.remove("error");
           detailStatus.textContent = "Загружаем пики и баны карты…";
-          const requestedId = match.id;
+          const requestedId = providerKey(match);
           try {
             const response = await fetch(
-              "/api/matches/" + encodeURIComponent(requestedId),
+              "/api/matches/" + requestedId,
               {
                 headers: apiHeaders(),
                 cache: "no-store",
@@ -1527,15 +1718,24 @@
                 "Сессия Telegram устарела. Закройте Mini App и откройте его заново через /live.",
               );
             }
+            if (response.status === 403)
+              throw new Error(
+                "Подробности матча недоступны на текущем тарифе источника.",
+              );
             if (!response.ok)
-              throw new Error("OpenDota не вернула подробности этой карты.");
+              throw new Error("Источник не вернул подробности этого матча.");
             const payload = await response.json();
             if (selectedId !== requestedId || selectedOrigin === null) return;
             selectedMatch = payload;
+            detailResponseMeta = responseMeta(response);
             renderDetail();
-            detailStatus.textContent = payload.draft?.length
-              ? "Драфт этой карты"
-              : "OpenDota не передала пики и баны для этой карты.";
+            const detailMessage =
+              payload.draft?.length > 0
+                ? "Драфт этой карты"
+                : "Источник не передал picks/bans для этого матча.";
+            detailStatus.textContent = detailResponseMeta.stale
+              ? detailMessage + " " + staleMessage(detailResponseMeta)
+              : detailMessage;
           } catch (error) {
             if (selectedId !== requestedId) return;
             detailStatus.textContent =
@@ -1592,7 +1792,7 @@
         }
 
         function openMatch(match, origin, mapNumber = null) {
-          selectedId = match.id;
+          selectedId = providerKey(match);
           selectedMapNumber = mapNumber;
           selectedOrigin = origin;
           returnScreen = origin;
@@ -1656,6 +1856,7 @@
         }
 
         async function loadMatches() {
+          void loadUpcomingMatches();
           if (busy) return;
           busy = true;
           refreshButton.setAttribute("aria-busy", "true");
@@ -1686,13 +1887,15 @@
             if (!Array.isArray(payload))
               throw new Error("Сервис вернул некорректный формат данных.");
             matches = payload;
-            status.textContent = "";
+            liveResponseMeta = responseMeta(response);
+            status.textContent = staleMessage(liveResponseMeta);
             document.getElementById("errorState").hidden = true;
             document.getElementById("emptyState").hidden = matches.length > 0;
             renderList();
             if (selectedId !== null && selectedOrigin === "live") {
               selectedMatch =
-                matches.find((match) => match.id === selectedId) || null;
+                matches.find((match) => providerKey(match) === selectedId) ||
+                null;
               if (selectedMatch) renderDetail();
               else showList();
             }

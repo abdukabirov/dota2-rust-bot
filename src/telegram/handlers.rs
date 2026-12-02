@@ -1,6 +1,6 @@
 use crate::{
-    providers::opendota::MatchProvider,
-    services::matches::{format_match, MatchService},
+    providers::MatchProvider,
+    services::matches::{format_match, MatchService, ServiceResponse},
 };
 use anyhow::Result;
 use std::time::Duration;
@@ -117,10 +117,24 @@ async fn send_provider_error(bot: &Bot, chat_id: ChatId, error: anyhow::Error) -
 async fn send_result(
     bot: &Bot,
     chat_id: ChatId,
-    result: Result<Vec<crate::domain::r#match::Match>>,
+    result: Result<ServiceResponse<Vec<crate::domain::r#match::Match>>>,
 ) -> Result<()> {
     match result {
-        Ok(matches) => send_matches(bot, chat_id, matches).await,
+        Ok(response) => {
+            send_matches(bot, chat_id, response.data).await?;
+            if response.stale {
+                send_text(
+                    bot,
+                    chat_id,
+                    format!(
+                        "Показан сохранённый ответ {} от {} UTC; данные устарели.",
+                        response.source, response.fetched_at
+                    ),
+                )
+                .await?;
+            }
+            Ok(())
+        }
         Err(error) => send_provider_error(bot, chat_id, error).await,
     }
 }

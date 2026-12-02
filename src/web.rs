@@ -1,4 +1,6 @@
-use crate::{providers::opendota::MatchProvider, services::matches::MatchService};
+use crate::{
+    domain::r#match::ProviderRef, providers::MatchProvider, services::matches::MatchService,
+};
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -8,6 +10,7 @@ use axum::{
     Json, Router,
 };
 use hmac::{Hmac, Mac};
+use serde::Serialize;
 use serde_json::json;
 use sha2::Sha256;
 use std::{
@@ -37,6 +40,7 @@ pub async fn serve<P: MatchProvider>(
     let app = Router::new()
         .route("/", get(index))
         .route("/api/matches", get(live_matches))
+        .route("/api/matches/upcoming", get(upcoming_matches))
         .route("/api/matches/{match_id}", get(match_details))
         .route("/api/tournaments", get(tournaments))
         .route(
@@ -44,6 +48,7 @@ pub async fn serve<P: MatchProvider>(
             get(tournament_matches),
         )
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .with_state(AppState { service, bot_token });
     axum::serve(listener, app).await?;
     Ok(())
@@ -69,6 +74,18 @@ async fn health() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn ready<P: MatchProvider>(State(state): State<AppState<P>>) -> StatusCode {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.service.check_database(),
+    )
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 async fn live_matches<P: MatchProvider>(
     State(state): State<AppState<P>>,
     headers: HeaderMap,
@@ -78,14 +95,27 @@ async fn live_matches<P: MatchProvider>(
     }
 
     match state.service.live().await {
-        Ok(matches) => no_store(Json(matches).into_response()),
+        Ok(matches) => provider_response(matches),
         Err(error) => {
             tracing::error!(%error, "Mini App could not load live matches");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Live matches are temporarily unavailable"})),
-            )
-                .into_response()
+            provider_error_response(&error, "Live matches are temporarily unavailable")
+        }
+    }
+}
+
+async fn upcoming_matches<P: MatchProvider>(
+    State(state): State<AppState<P>>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !authorized(&headers, &state.bot_token) {
+        return unauthorized();
+    }
+
+    match state.service.upcoming().await {
+        Ok(matches) => provider_response(matches),
+        Err(error) => {
+            tracing::error!(%error, "Mini App could not load upcoming matches");
+            provider_error_response(&error, "Upcoming matches are temporarily unavailable")
         }
     }
 }
@@ -99,60 +129,137 @@ async fn tournaments<P: MatchProvider>(
     }
 
     match state.service.tournaments().await {
-        Ok(tournaments) => no_store(Json(tournaments).into_response()),
+        Ok(tournaments) => provider_response(tournaments),
         Err(error) => {
             tracing::error!(%error, "Mini App could not load tournament leagues");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Tournament archive is temporarily unavailable"})),
-            )
-                .into_response()
+            provider_error_response(&error, "Tournament archive is temporarily unavailable")
         }
     }
 }
 
 async fn match_details<P: MatchProvider>(
     State(state): State<AppState<P>>,
-    Path(match_id): Path<i64>,
+    Path(match_id): Path<String>,
     headers: HeaderMap,
 ) -> Response<Body> {
     if !authorized(&headers, &state.bot_token) {
         return unauthorized();
     }
 
-    match state.service.get_match(match_id).await {
-        Ok(value) => no_store(Json(value).into_response()),
+    let reference = match parse_provider_ref(&state.service, &match_id) {
+        Ok(reference) => reference,
+        Err(response) => return *response,
+    };
+    match state.service.get_match(reference).await {
+        Ok(value) => provider_response(value),
         Err(error) => {
-            tracing::error!(match_id, %error, "Mini App could not load match details");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Match details are temporarily unavailable"})),
-            )
-                .into_response()
+            tracing::error!(%match_id, %error, "Mini App could not load match details");
+            provider_error_response(&error, "Match details are temporarily unavailable")
         }
     }
 }
 
 async fn tournament_matches<P: MatchProvider>(
     State(state): State<AppState<P>>,
-    Path(league_id): Path<i64>,
+    Path(league_id): Path<String>,
     headers: HeaderMap,
 ) -> Response<Body> {
     if !authorized(&headers, &state.bot_token) {
         return unauthorized();
     }
 
-    match state.service.tournament_matches(league_id).await {
-        Ok(matches) => no_store(Json(matches).into_response()),
+    let reference = match parse_provider_ref(&state.service, &league_id) {
+        Ok(reference) => reference,
+        Err(response) => return *response,
+    };
+    match state.service.tournament_matches(reference).await {
+        Ok(matches) => provider_response(matches),
         Err(error) => {
-            tracing::error!(league_id, %error, "Mini App could not load tournament matches");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "Tournament matches are temporarily unavailable"})),
-            )
-                .into_response()
+            tracing::error!(%league_id, %error, "Mini App could not load tournament matches");
+            provider_error_response(&error, "Tournament matches are temporarily unavailable")
         }
     }
+}
+
+fn parse_provider_ref<P: MatchProvider>(
+    service: &MatchService<P>,
+    key: &str,
+) -> Result<ProviderRef, Box<Response<Body>>> {
+    let Some(legacy_source) = service.default_source() else {
+        tracing::error!("configured match provider returned an empty source priority");
+        return Err(Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Match provider configuration is invalid"})),
+            )
+                .into_response(),
+        ));
+    };
+    ProviderRef::parse_key(key, legacy_source).map_err(|error| {
+        Box::new((StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response())
+    })
+}
+
+fn provider_error_response(error: &anyhow::Error, generic_message: &str) -> Response<Body> {
+    let Some(error) = error.downcast_ref::<crate::providers::http::ProviderError>() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": generic_message})),
+        )
+            .into_response();
+    };
+    let (status, message) = match error {
+        crate::providers::http::ProviderError::Unauthorized { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "The external data provider rejected its configured credentials",
+        ),
+        crate::providers::http::ProviderError::Forbidden {
+            provider: crate::domain::r#match::DataSource::PandaScore,
+        } => (
+            StatusCode::FORBIDDEN,
+            "This PandaScore resource is not available on the configured plan",
+        ),
+        crate::providers::http::ProviderError::Forbidden { .. } => (
+            StatusCode::BAD_GATEWAY,
+            "The external data provider denied access to this resource",
+        ),
+        crate::providers::http::ProviderError::NotFound { .. } => (
+            StatusCode::NOT_FOUND,
+            "The requested resource was not found by its data provider",
+        ),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, generic_message),
+    };
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+fn provider_response<T: Serialize>(
+    response: crate::services::matches::ServiceResponse<T>,
+) -> Response<Body> {
+    let mut result = no_store(Json(response.data).into_response());
+    let source = match response.source {
+        crate::domain::r#match::DataSource::OpenDota => "opendota",
+        crate::domain::r#match::DataSource::PandaScore => "pandascore",
+    };
+    result
+        .headers_mut()
+        .insert("x-data-source", HeaderValue::from_static(source));
+    result.headers_mut().insert(
+        "x-data-stale",
+        HeaderValue::from_static(if response.stale { "true" } else { "false" }),
+    );
+    let fetched_at = match HeaderValue::try_from(response.fetched_at.to_string()) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::error!(%error, "could not encode provider cache timestamp");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Provider metadata could not be encoded"})),
+            )
+                .into_response();
+        }
+    };
+    result.headers_mut().insert("x-data-fetched-at", fetched_at);
+    result
 }
 
 fn authorized(headers: &HeaderMap, bot_token: &str) -> bool {
